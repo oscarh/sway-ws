@@ -324,7 +324,13 @@ func pick(moveWindow bool) error {
 	if moveWindow {
 		prompt = "move to"
 	}
-	choice, err := menu(prompt, nav.PickItems(ipc.Names(wss)))
+	var urgent []string
+	for _, ws := range wss {
+		if ws.Urgent {
+			urgent = append(urgent, ws.Name)
+		}
+	}
+	choice, err := menu(prompt, nav.PickItems(ipc.Names(wss), urgent))
 	if err != nil || choice == "" {
 		return err
 	}

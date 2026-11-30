@@ -39,6 +39,10 @@ The current project is always the one of the focused workspace.
 
 ### Picker
 
+Workspaces with an urgent window come first, marked `! ` (`! app:2:mail`),
+so one in another project is easy to find; type `!` to list only those.
+dmenu-style menus cannot colour single lines, hence the mark.
+
 What is selected or typed in `pick` / `pick-move` resolves as:
 
 - an existing workspace: that workspace

@@ -11,9 +11,17 @@ import (
 var names = []string{"web:1", "home:2:fw", "slack", "home:1"}
 
 func TestPickItems(t *testing.T) {
-	assert.DeepEqual(t, PickItems(names), []string{
+	assert.DeepEqual(t, PickItems(names, nil), []string{
 		"home", "main", "web",
 		"home:1", "home:2:fw", "slack", "web:1",
+	})
+}
+
+func TestPickItemsUrgentFirst(t *testing.T) {
+	assert.DeepEqual(t, PickItems(names, []string{"web:1", "home:2:fw"}), []string{
+		"! home:2:fw", "! web:1",
+		"home", "main", "web",
+		"home:1", "slack",
 	})
 }
 
@@ -33,6 +41,8 @@ func TestPickTarget(t *testing.T) {
 		"main":      "slack",
 		"home:5:db": "home:5:db",
 		"  web ":    "web:1",
+		"! web:1":   "web:1",
+		"! nope":    "web:2:nope",
 	}
 	for in, want := range cases {
 		t.Run(in, func(t *testing.T) {
