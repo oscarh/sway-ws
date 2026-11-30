@@ -11,58 +11,75 @@ import (
 
 var names = []string{"home:1", "home:2:fw", "home:3", "web:1", "web:2"}
 
+// at is a single output, L, showing ws.
+func at(ws string) View {
+	return View{Shown: map[string]string{"L": ws}, Focused: "L"}
+}
+
+// two is outputs L and R, focus on the first named.
+func two(l, r, focused string) View {
+	return View{Shown: map[string]string{"L": l, "R": r}, Focused: focused}
+}
+
 func TestObserveTracksPerProject(t *testing.T) {
 	s := New()
-	s.Observe("home:1")
-	s.Observe("home:2:fw")
-	s.Observe("web:2")
-	s.Observe("web:1")
+	s.Observe(at("home:1"))
+	s.Observe(at("home:2:fw"))
+	s.Observe(at("web:2"))
+	s.Observe(at("web:1"))
 
-	assert.DeepEqual(t, *s.Projects["home"], Project{Last: "home:2:fw", Prev: "home:1"})
-	assert.DeepEqual(t, *s.Projects["web"], Project{Last: "web:1", Prev: "web:2"})
+	assert.Equal(t, s.Projects["home"].Last, "home:2:fw")
+	assert.DeepEqual(t, s.Projects["home"].Recent, []string{"home:2:fw", "home:1"})
+	assert.DeepEqual(t, s.Projects["web"].Recent, []string{"web:1", "web:2"})
 	assert.Equal(t, s.Current, "web")
 	assert.DeepEqual(t, s.Recent, []string{"web", "home"})
 }
 
-func TestObserveSameWorkspaceKeepsPrev(t *testing.T) {
+func TestObserveOutputHistory(t *testing.T) {
 	s := New()
-	s.Observe("home:1")
-	s.Observe("home:2:fw")
-	s.Observe("home:2:fw")
-	assert.DeepEqual(t, *s.Projects["home"], Project{Last: "home:2:fw", Prev: "home:1"})
+	s.Observe(two("home:1", "web:1", "L"))
+	s.Observe(two("home:2:fw", "web:1", "L"))
+	s.Observe(two("home:2:fw", "web:1", "R"))
+
+	assert.DeepEqual(t, *s.Outputs["L"], Output{Cur: "home:2:fw", Prev: "home:1"})
+	assert.DeepEqual(t, *s.Outputs["R"], Output{Cur: "web:1"})
+
+	ws, ok := s.ToggleTarget("L", names)
+	assert.Assert(t, ok)
+	assert.Equal(t, ws, "home:1")
+	_, ok = s.ToggleTarget("R", names)
+	assert.Assert(t, !ok, "R has shown nothing else")
+	_, ok = s.ToggleTarget("L", []string{"home:2:fw"})
+	assert.Assert(t, !ok, "home:1 is gone")
 }
 
-func TestProjectToggleReturnsToLastWorkspace(t *testing.T) {
+func TestLayoutIsStickyPerOutput(t *testing.T) {
 	s := New()
-	s.Observe("home:3")
-	s.Observe("web:2")
+	s.Observe(two("home:1", "home:2:fw", "L"))
+	// web takes over L for a while; home keeps its claim on L.
+	s.Observe(two("web:1", "home:2:fw", "L"))
+	assert.DeepEqual(t, s.Layout("home", names), map[string]string{"L": "home:1", "R": "home:2:fw"})
+	assert.DeepEqual(t, s.Layout("web", names), map[string]string{"L": "web:1"})
 
-	ws, ok := s.ProjectToggleTarget(names, "main")
-	assert.Assert(t, ok)
-	assert.Equal(t, ws, "home:3")
+	// A workspace is in the layout once, on the output it was last on.
+	s.Observe(two("web:1", "home:1", "R"))
+	assert.DeepEqual(t, s.Layout("home", names), map[string]string{"R": "home:1"})
 
-	s.Observe(ws)
-	ws, ok = s.ProjectToggleTarget(names, "main")
-	assert.Assert(t, ok)
-	assert.Equal(t, ws, "web:2")
+	// Gone workspaces drop out.
+	assert.DeepEqual(t, s.Layout("home", []string{"web:1"}), map[string]string{})
 }
 
-func TestToggleStaysInProject(t *testing.T) {
+func TestCandidates(t *testing.T) {
 	s := New()
-	s.Observe("home:1")
-	s.Observe("web:1")
-	_, ok := s.ToggleTarget(names)
-	assert.Assert(t, !ok)
-
-	s.Observe("web:2")
-	ws, ok := s.ToggleTarget(names)
-	assert.Assert(t, ok)
-	assert.Equal(t, ws, "web:1")
+	s.Observe(at("home:3"))
+	s.Observe(at("home:1"))
+	assert.DeepEqual(t, s.Candidates("home", names), []string{"home:1", "home:3", "home:2:fw"})
+	assert.DeepEqual(t, s.Candidates("web", names), []string{"web:1", "web:2"})
 }
 
 func TestProjectTargetFallsBack(t *testing.T) {
 	s := New()
-	s.Observe("home:9")
+	s.Observe(at("home:9"))
 
 	ws, ok := s.ProjectTarget("home", names)
 	assert.Assert(t, ok)
@@ -74,22 +91,34 @@ func TestProjectTargetFallsBack(t *testing.T) {
 
 func TestRenameIntoOtherProjectIsIgnored(t *testing.T) {
 	s := New()
-	s.Observe("home:3")
+	s.Observe(at("home:3"))
 	s.Rename("home:3", "web:3")
 	ws, ok := s.ProjectTarget("home", append(names, "web:3"))
 	assert.Assert(t, ok)
 	assert.Equal(t, ws, "home:1")
 }
 
+func TestRenameUpdatesHistory(t *testing.T) {
+	s := New()
+	s.Observe(two("home:1", "home:2:fw", "L"))
+	s.Observe(two("home:3", "home:2:fw", "R"))
+	s.Rename("home:2:fw", "home:2:db")
+	all := []string{"home:1", "home:2:db", "home:3"}
+	assert.DeepEqual(t, s.Layout("home", all), map[string]string{"L": "home:3", "R": "home:2:db"})
+	assert.DeepEqual(t, s.Projects["home"].Recent, []string{"home:2:db", "home:1"})
+	assert.Equal(t, s.Outputs["R"].Cur, "home:2:db")
+}
+
 func TestPrune(t *testing.T) {
 	s := New()
-	s.Observe("gone:1")
-	s.Observe("home:1")
+	s.Observe(at("gone:1"))
+	s.Observe(at("home:1"))
 	s.Prune(names)
 	_, ok := s.Projects["gone"]
 	assert.Assert(t, !ok)
 	_, ok = s.Projects["home"]
 	assert.Assert(t, ok)
+	assert.DeepEqual(t, s.Recent, []string{"home"})
 }
 
 func TestFileRoundTrip(t *testing.T) {
@@ -97,7 +126,7 @@ func TestFileRoundTrip(t *testing.T) {
 	f, err := Open(path)
 	assert.NilError(t, err)
 	s := f.Load()
-	s.Observe("home:1")
+	s.Observe(two("home:1", "web:1", "L"))
 	assert.NilError(t, f.Save(s))
 	assert.NilError(t, f.Close())
 
@@ -116,90 +145,54 @@ func TestFileCorruptIsEmpty(t *testing.T) {
 	assert.DeepEqual(t, f.Load(), New())
 }
 
-func TestSnapshotAndRestore(t *testing.T) {
-	s := New()
-	s.Observe("home:1")
-	s.Snapshot([]string{"home:1", "home:4"})
-	s.Observe("web:1")
-	s.Snapshot(nil)
-	assert.DeepEqual(t, s.Projects["home"].Visible, []string{"home:1", "home:4"})
-
-	all := slices.Concat(names, []string{"home:4"})
-	assert.DeepEqual(t, s.Restore("home", "home:1", all, []string{"web:1"}), []string{"home:4"})
-	assert.DeepEqual(t, s.Restore("home", "home:4", all, []string{"web:1"}), []string{"home:1"})
-	// Already on screen, or gone.
-	assert.DeepEqual(t, s.Restore("home", "home:1", all, []string{"home:4"}), []string(nil))
-	assert.DeepEqual(t, s.Restore("home", "home:1", names, nil), []string(nil))
-	assert.DeepEqual(t, s.Restore("nope", "nope:1", all, nil), []string(nil))
-}
-
-func TestRenameUpdatesVisible(t *testing.T) {
-	s := New()
-	s.Observe("home:1")
-	s.Snapshot([]string{"home:1", "home:2:fw"})
-	s.Rename("home:2:fw", "home:2:db")
-	assert.DeepEqual(t, s.Projects["home"].Visible, []string{"home:1", "home:2:db"})
-}
-
 var withMain = slices.Concat(names, []string{"dev:1", "slack", "main:2"})
 
 func TestProjectTogglePassesOverHome(t *testing.T) {
 	s := New()
-	s.Observe("home:3")
-	s.Observe("web:2")
-	s.Observe("slack")
+	s.Observe(at("home:3"))
+	s.Observe(at("web:2"))
+	s.Observe(at("slack"))
 
 	// From home back to the latest other project.
-	ws, ok := s.ProjectToggleTarget(withMain, "main")
+	p, ok := s.ProjectToggleTarget(withMain, "main")
 	assert.Assert(t, ok)
-	assert.Equal(t, ws, "web:2")
+	assert.Equal(t, p, "web")
 
 	// A look at home does not break toggling between web and home.
-	s.Observe("web:2")
-	ws, ok = s.ProjectToggleTarget(withMain, "main")
+	s.Observe(at("web:2"))
+	p, ok = s.ProjectToggleTarget(withMain, "main")
 	assert.Assert(t, ok)
-	assert.Equal(t, ws, "home:3")
+	assert.Equal(t, p, "home")
 }
 
 func TestProjectToggleFallsBackToHome(t *testing.T) {
 	s := New()
-	s.Observe("slack")
-	s.Observe("web:1")
-	ws, ok := s.ProjectToggleTarget([]string{"web:1", "slack"}, "main")
+	s.Observe(at("slack"))
+	s.Observe(at("web:1"))
+	p, ok := s.ProjectToggleTarget([]string{"web:1", "slack"}, "main")
 	assert.Assert(t, ok)
-	assert.Equal(t, ws, "slack")
+	assert.Equal(t, p, "main")
 
-	s.Observe("slack")
+	s.Observe(at("slack"))
 	_, ok = s.ProjectToggleTarget([]string{"slack"}, "main")
 	assert.Assert(t, !ok, "nowhere to go from home without other projects")
 }
 
 func TestHomeAndBack(t *testing.T) {
 	s := New()
-	s.Observe("dev:1")
-	s.Observe("web:2")
+	s.Observe(at("dev:1"))
+	s.Observe(at("web:2"))
 
-	ws, ok := s.HomeTarget(withMain, "main")
+	p, ok := s.HomeTarget(withMain, "main")
 	assert.Assert(t, ok)
-	assert.Equal(t, ws, "main:2", "no home workspace used yet: the lowest-numbered")
+	assert.Equal(t, p, "main")
 
-	s.Observe("slack")
-	ws, ok = s.HomeTarget(withMain, "main")
+	s.Observe(at("slack"))
+	p, ok = s.HomeTarget(withMain, "main")
 	assert.Assert(t, ok)
-	assert.Equal(t, ws, "web:2", "back to where we were")
-
-	s.Observe(ws)
-	ws, _ = s.HomeTarget(withMain, "main")
-	assert.Equal(t, ws, "slack", "the home workspace last used")
-
-	ws, _ = s.HomeTarget(names, "main")
-	assert.Equal(t, ws, "main:1", "home without workspaces gets its first")
+	assert.Equal(t, p, "web", "back to where we were")
 }
 
-func TestPruneDropsGoneProjectsFromRecent(t *testing.T) {
-	s := New()
-	s.Observe("gone:1")
-	s.Observe("web:1")
-	s.Prune(names)
-	assert.DeepEqual(t, s.Recent, []string{"web"})
+func TestOutputsSorted(t *testing.T) {
+	assert.DeepEqual(t, Outputs(map[string]string{"R": "", "L": "", "M": ""}), []string{"L", "M", "R"})
 }

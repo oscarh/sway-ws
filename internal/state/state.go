@@ -1,4 +1,5 @@
-// Package state keeps per-project workspace history in a small JSON file.
+// Package state keeps per-project and per-output workspace history in a
+// small JSON file.
 package state
 
 import (
@@ -7,23 +8,69 @@ import (
 	"github.com/oscarh/sway-ws/internal/wsname"
 )
 
+// recentMax bounds the per-project list of recently used workspaces.
+const recentMax = 16
+
 type Project struct {
+	// Last is the workspace last focused in the project.
 	Last string `json:"last,omitempty"`
+	// Recent lists the project's workspaces, most recently focused first.
+	Recent []string `json:"recent,omitempty"`
+	// Layout is the workspace the project last showed on each output. It is
+	// sticky: an output that now shows another project keeps its entry, so
+	// opening the project brings it back there.
+	Layout map[string]string `json:"layout,omitempty"`
+}
+
+// Output is the history of one output, for going back on that output only.
+type Output struct {
+	Cur  string `json:"cur,omitempty"`
 	Prev string `json:"prev,omitempty"`
-	// Visible are the project's workspaces that were on screen, on any
-	// output, the last time it had the focus.
-	Visible []string `json:"visible,omitempty"`
 }
 
 type State struct {
 	Projects map[string]*Project `json:"projects"`
-	Current  string              `json:"current,omitempty"`
+	Outputs  map[string]*Output  `json:"outputs,omitempty"`
+	// Current is the project on the focused output.
+	Current string `json:"current,omitempty"`
 	// Recent lists projects, most recently focused first.
 	Recent []string `json:"recent,omitempty"`
 }
 
+// View is what sway shows: the visible workspace on each output, and which
+// output has the focus.
+type View struct {
+	Shown   map[string]string
+	Focused string
+}
+
+// Workspace is the one on the focused output.
+func (v View) Workspace() string {
+	return v.Shown[v.Focused]
+}
+
+// OutputOf is the output showing ws, if any.
+func (v View) OutputOf(ws string) (string, bool) {
+	for _, o := range Outputs(v.Shown) {
+		if v.Shown[o] == ws {
+			return o, true
+		}
+	}
+	return "", false
+}
+
+// Outputs are the keys of an output map, sorted, for a stable order.
+func Outputs(m map[string]string) []string {
+	res := make([]string, 0, len(m))
+	for k := range m {
+		res = append(res, k)
+	}
+	slices.Sort(res)
+	return res
+}
+
 func New() *State {
-	return &State{Projects: map[string]*Project{}}
+	return &State{Projects: map[string]*Project{}, Outputs: map[string]*Output{}}
 }
 
 func (s *State) project(name string) *Project {
@@ -35,11 +82,50 @@ func (s *State) project(name string) *Project {
 		p = &Project{}
 		s.Projects[name] = p
 	}
+	if p.Layout == nil {
+		p.Layout = map[string]string{}
+	}
 	return p
 }
 
-// Observe records that ws is now focused.
-func (s *State) Observe(ws string) {
+func (s *State) output(name string) *Output {
+	if s.Outputs == nil {
+		s.Outputs = map[string]*Output{}
+	}
+	o, ok := s.Outputs[name]
+	if !ok {
+		o = &Output{}
+		s.Outputs[name] = o
+	}
+	return o
+}
+
+// Observe records what sway shows: the focused workspace for the project
+// history, and every output's workspace for the output histories and the
+// project layouts.
+func (s *State) Observe(v View) {
+	for _, out := range Outputs(v.Shown) {
+		ws := v.Shown[out]
+		if ws == "" {
+			continue
+		}
+		o := s.output(out)
+		if o.Cur != ws {
+			o.Prev, o.Cur = o.Cur, ws
+		}
+		p := s.project(wsname.Parse(ws).Project)
+		for other, w := range p.Layout {
+			if w == ws && other != out {
+				delete(p.Layout, other)
+			}
+		}
+		p.Layout[out] = ws
+	}
+
+	ws := v.Workspace()
+	if ws == "" {
+		return
+	}
 	proj := wsname.Parse(ws).Project
 	s.Current = proj
 	if len(s.Recent) == 0 || s.Recent[0] != proj {
@@ -47,9 +133,13 @@ func (s *State) Observe(ws string) {
 		s.Recent = slices.Insert(s.Recent, 0, proj)
 	}
 	p := s.project(proj)
-	if p.Last != ws {
-		p.Prev = p.Last
-		p.Last = ws
+	p.Last = ws
+	if len(p.Recent) == 0 || p.Recent[0] != ws {
+		p.Recent = slices.DeleteFunc(p.Recent, func(r string) bool { return r == ws })
+		p.Recent = slices.Insert(p.Recent, 0, ws)
+		if len(p.Recent) > recentMax {
+			p.Recent = p.Recent[:recentMax]
+		}
 	}
 }
 
@@ -71,72 +161,72 @@ func (s *State) ProjectTarget(project string, names []string) (string, bool) {
 	return "", false
 }
 
-// ToggleTarget is the previously used workspace in the current project.
-func (s *State) ToggleTarget(names []string) (string, bool) {
-	p, ok := s.Projects[s.Current]
-	if !ok || !valid(p.Prev, s.Current, names) {
-		return "", false
+// Layout is the project's remembered layout, limited to workspaces that
+// still exist in it.
+func (s *State) Layout(project string, names []string) map[string]string {
+	res := map[string]string{}
+	if p, ok := s.Projects[project]; ok {
+		for out, ws := range p.Layout {
+			if valid(ws, project, names) {
+				res[out] = ws
+			}
+		}
 	}
-	return p.Prev, true
+	return res
 }
 
-// ProjectToggleTarget is the workspace to land on in the most recent
-// project other than the current one. The home project is passed over, so
-// a look at it does not come between the projects being toggled; it is
-// used only when there is no other project.
-func (s *State) ProjectToggleTarget(names []string, home string) (string, bool) {
-	for _, p := range s.Recent {
-		if p == s.Current || p == home {
-			continue
+// Candidates are the project's workspaces in the order to fall back on:
+// most recently used first, then the rest by number.
+func (s *State) Candidates(project string, names []string) []string {
+	var res []string
+	if p, ok := s.Projects[project]; ok {
+		for _, ws := range p.Recent {
+			if valid(ws, project, names) {
+				res = append(res, ws)
+			}
 		}
-		if ws, ok := s.ProjectTarget(p, names); ok {
-			return ws, true
+	}
+	for _, n := range wsname.InProject(names, project) {
+		if !slices.Contains(res, n.Raw) {
+			res = append(res, n.Raw)
+		}
+	}
+	return res
+}
+
+// ToggleTarget is the workspace the output showed before the current one.
+func (s *State) ToggleTarget(output string, names []string) (string, bool) {
+	o, ok := s.Outputs[output]
+	if !ok || o.Prev == "" || !slices.Contains(names, o.Prev) {
+		return "", false
+	}
+	return o.Prev, true
+}
+
+// ProjectToggleTarget is the most recent project other than the current
+// one. The home project is passed over, so a look at it does not come
+// between the projects being toggled; it is used only when there is no
+// other project.
+func (s *State) ProjectToggleTarget(names []string, home string) (string, bool) {
+	live := wsname.Projects(names)
+	for _, p := range s.Recent {
+		if p != s.Current && p != home && slices.Contains(live, p) {
+			return p, true
 		}
 	}
 	if s.Current != home {
-		return s.ProjectTarget(home, names)
+		return home, true
 	}
 	return "", false
 }
 
-// HomeTarget goes to the home project, or back from it to the project
-// Alt+Tab would go to. A home project without workspaces gets its first.
+// HomeTarget is the project to open for the home key: home, or back from it
+// to the project the project toggle would open.
 func (s *State) HomeTarget(names []string, home string) (string, bool) {
 	if s.Current == home {
 		return s.ProjectToggleTarget(names, home)
 	}
-	if ws, ok := s.ProjectTarget(home, names); ok {
-		return ws, true
-	}
-	return wsname.Format(home, 1), true
-}
-
-// Snapshot records which workspaces of the current project are on screen.
-// An empty set is ignored: then the project is not on screen at all, and
-// the previous record is the better one to restore.
-func (s *State) Snapshot(visible []string) {
-	if len(visible) == 0 || s.Current == "" {
-		return
-	}
-	s.project(s.Current).Visible = slices.Clone(visible)
-}
-
-// Restore lists the workspaces to show before focusing target when entering
-// project, so that the project comes back on every output it was on.
-// Workspaces that are gone, have moved to another project, or are already
-// on screen are skipped.
-func (s *State) Restore(project, target string, names, visibleNow []string) []string {
-	p, ok := s.Projects[project]
-	if !ok {
-		return nil
-	}
-	var res []string
-	for _, ws := range p.Visible {
-		if ws != target && valid(ws, project, names) && !slices.Contains(visibleNow, ws) {
-			res = append(res, ws)
-		}
-	}
-	return res
+	return home, true
 }
 
 func (s *State) Rename(from, to string) {
@@ -144,13 +234,23 @@ func (s *State) Rename(from, to string) {
 		if p.Last == from {
 			p.Last = to
 		}
-		if p.Prev == from {
-			p.Prev = to
-		}
-		for i, ws := range p.Visible {
+		for i, ws := range p.Recent {
 			if ws == from {
-				p.Visible[i] = to
+				p.Recent[i] = to
 			}
+		}
+		for out, ws := range p.Layout {
+			if ws == from {
+				p.Layout[out] = to
+			}
+		}
+	}
+	for _, o := range s.Outputs {
+		if o.Cur == from {
+			o.Cur = to
+		}
+		if o.Prev == from {
+			o.Prev = to
 		}
 	}
 }

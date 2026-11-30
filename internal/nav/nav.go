@@ -1,4 +1,5 @@
-// Package nav decides which workspace a picker selection refers to.
+// Package nav decides what a command asks for: which workspace a picker
+// selection refers to, and what every output should show afterwards.
 package nav
 
 import (
@@ -42,40 +43,47 @@ func PickItems(names, urgent []string) []string {
 	return items
 }
 
+// Choice is what a picker selection asks for: a workspace to show, or a
+// project to open with its layout.
+type Choice struct {
+	Workspace string
+	Project   string
+}
+
 // PickTarget resolves what the user selected or typed in the picker:
 //   - an existing workspace is used as is; UrgentMark is dropped
-//   - an existing project lands on the workspace last used there
+//   - an existing project is opened
 //   - "proj:" (trailing colon) does the same, or creates proj:1
 //   - any other bare name becomes a new workspace in the current project,
 //     in its lowest free slot
 //   - anything else with a colon is created as typed
-func PickTarget(st *state.State, names []string, input string) string {
+func PickTarget(st *state.State, names []string, input string) Choice {
 	input = strings.TrimSpace(input)
 	if input == "" {
-		return ""
+		return Choice{}
 	}
 	if slices.Contains(names, input) {
-		return input
+		return Choice{Workspace: input}
 	}
 	input = strings.TrimPrefix(input, UrgentMark)
 	if slices.Contains(names, input) {
-		return input
+		return Choice{Workspace: input}
 	}
 	if p, ok := strings.CutSuffix(input, ":"); ok && p != "" && !strings.Contains(p, ":") {
-		if ws, ok := st.ProjectTarget(p, names); ok {
-			return ws
+		if _, ok := st.ProjectTarget(p, names); ok {
+			return Choice{Project: p}
 		}
-		return wsname.Format(p, 1)
+		return Choice{Workspace: wsname.Format(p, 1)}
 	}
 	if strings.Contains(input, ":") {
-		return input
+		return Choice{Workspace: input}
 	}
-	if ws, ok := st.ProjectTarget(input, names); ok {
-		return ws
+	if _, ok := st.ProjectTarget(input, names); ok {
+		return Choice{Project: input}
 	}
 	cur := st.Current
 	if cur == "" {
 		cur = wsname.Main
 	}
-	return wsname.Format(cur, wsname.FreeSlot(names, cur)) + ":" + input
+	return Choice{Workspace: wsname.Format(cur, wsname.FreeSlot(names, cur)) + ":" + input}
 }

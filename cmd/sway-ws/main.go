@@ -19,22 +19,23 @@ var version = "dev"
 
 const usage = `usage: sway-ws <command>
 
-  focus N         focus workspace N of the current project
+  focus N         show workspace N of the current project on the focused
+                  output
   move N          move the focused window to workspace N of the current project
-  toggle          focus the previously used workspace of the current project
+  toggle          show the workspace the focused output showed before
   project-toggle [--home NAME]
-                  focus the last used workspace of the most recent other
-                  project, passing over the home project (default main)
-  home [NAME]     go to the home project (default main), or back again
-  pick            pick a project or workspace with wmenu and focus it
+                  open the most recent other project, passing over the
+                  home project (default main)
+  home [NAME]     open the home project (default main), or go back again
+  pick            pick a workspace to show or a project to open, with wmenu
   pick-move       pick a project or workspace with wmenu and move the window there
   rename          rename the focused workspace
   label           change only the label of the focused workspace ("-" clears)
   nth N [--output OUT]
-                  focus the N-th workspace of the project shown on OUT
+                  show the N-th workspace of the project on OUT there
                   (default: the focused output); for bar clicks
   other N [--output OUT]
-                  go to the N-th other project, alphabetically, as seen
+                  open the N-th other project, alphabetically, as seen
                   from OUT; for bar clicks. "!NAME" means an output other
                   than NAME
 
@@ -44,6 +45,9 @@ const usage = `usage: sway-ws <command>
   waybar-more N   waybar module: count of workspaces beyond the first N
   waybar-other N  waybar module: N-th other project
   version         print the version
+
+Showing a workspace puts it on the focused output; opening a project brings
+back its layout on all outputs. See the README.
 
 Menus run wmenu unless SWAY_WS_MENU is set to a dmenu-compatible command,
 which is run through sh with the prompt in SWAY_WS_PROMPT.
@@ -78,12 +82,12 @@ func run(cmd string, args []string) error {
 			if cmd == "move" {
 				return s.move(ws)
 			}
-			return s.focus(ws)
+			return s.show(ws, s.view.Focused)
 		})
 	case "toggle":
 		return withSession(func(s *session) error {
-			if ws, ok := s.st.ToggleTarget(s.names); ok {
-				return s.focus(ws)
+			if ws, ok := s.st.ToggleTarget(s.view.Focused, s.names); ok {
+				return s.show(ws, s.view.Focused)
 			}
 			return nil
 		})
@@ -96,8 +100,8 @@ func run(cmd string, args []string) error {
 			return errors.New("usage: project-toggle [--home NAME]")
 		}
 		return withSession(func(s *session) error {
-			if ws, ok := s.st.ProjectToggleTarget(s.names, home); ok {
-				return s.focus(ws)
+			if p, ok := s.st.ProjectToggleTarget(s.names, home); ok {
+				return s.open(p, s.view.Focused)
 			}
 			return nil
 		})
@@ -111,8 +115,8 @@ func run(cmd string, args []string) error {
 			return errors.New("usage: home [NAME]")
 		}
 		return withSession(func(s *session) error {
-			if ws, ok := s.st.HomeTarget(s.names, home); ok {
-				return s.focus(ws)
+			if p, ok := s.st.HomeTarget(s.names, home); ok {
+				return s.open(p, s.view.Focused)
 			}
 			return nil
 		})
@@ -128,11 +132,12 @@ func run(cmd string, args []string) error {
 			return err
 		}
 		return withSession(func(s *session) error {
-			ws := wsname.InProject(s.names, s.projectOn(output))
+			out, project := s.on(output)
+			ws := wsname.InProject(s.names, project)
 			if n > len(ws) {
 				return nil
 			}
-			return s.focus(ws[n-1].Raw)
+			return s.show(ws[n-1].Raw, out)
 		})
 	case "other":
 		n, output, err := barArgs(args)
@@ -140,14 +145,12 @@ func run(cmd string, args []string) error {
 			return err
 		}
 		return withSession(func(s *session) error {
-			others := wsname.Others(s.names, s.projectOn(output))
+			out, project := s.on(output)
+			others := wsname.Others(s.names, project)
 			if n > len(others) {
 				return nil
 			}
-			if ws, ok := s.st.ProjectTarget(others[n-1], s.names); ok {
-				return s.focus(ws)
-			}
-			return nil
+			return s.open(others[n-1], out)
 		})
 	case "waybar":
 		return waybarProject()
@@ -192,18 +195,31 @@ func barArgs(args []string) (int, string, error) {
 
 // session holds the state lock for the duration of one command.
 type session struct {
-	conn    *ipc.Conn
-	file    *state.File
-	st      *state.State
-	wss     []ipc.Workspace
-	names   []string
-	visible []string
-	// start is the project that had the focus when the command started.
-	start string
+	conn  *ipc.Conn
+	file  *state.File
+	st    *state.State
+	wss   []ipc.Workspace
+	names []string
+	// view is what sway showed when the command started.
+	view state.View
 }
 
-// withSession first records the focused workspace, so switches made outside
-// sway-ws (mouse, focus stealing) still end up in the history.
+func viewOf(wss []ipc.Workspace) state.View {
+	v := state.View{Shown: map[string]string{}}
+	for _, w := range wss {
+		if w.Visible {
+			v.Shown[w.Output] = w.Name
+		}
+		if w.Focused {
+			v.Focused = w.Output
+		}
+	}
+	return v
+}
+
+// withSession records what sway shows before and after the command, so
+// switches made outside sway-ws (mouse, focus stealing) still end up in
+// the history.
 func withSession(fn func(*session) error) error {
 	sock, err := ipc.SocketPath()
 	if err != nil {
@@ -228,56 +244,66 @@ func withSession(fn func(*session) error) error {
 	if err != nil {
 		return err
 	}
-	s := &session{conn: conn, file: file, st: file.Load(), wss: wss, names: ipc.Names(wss)}
-	for _, w := range wss {
-		if w.Visible {
-			s.visible = append(s.visible, w.Name)
-		}
-	}
-	if f, ok := ipc.Focused(wss); ok {
-		s.st.Observe(f.Name)
-	}
-	s.start = s.st.Current
-	var mine []string
-	for _, ws := range s.visible {
-		if wsname.Parse(ws).Project == s.start {
-			mine = append(mine, ws)
-		}
-	}
-	s.st.Snapshot(mine)
+	s := &session{conn: conn, file: file, st: file.Load(), wss: wss, names: ipc.Names(wss), view: viewOf(wss)}
+	s.st.Observe(s.view)
 
 	fnErr := fn(s)
 
 	if wss, err := conn.Workspaces(); err == nil {
+		s.st.Observe(viewOf(wss))
 		s.st.Prune(ipc.Names(wss))
 	}
 	return errors.Join(fnErr, file.Save(s.st))
 }
 
-// projectOn is the project shown on output, see ipc.OnOutput.
-func (s *session) projectOn(output string) string {
+// on resolves a bar's output selector, see ipc.OnOutput, to the output and
+// the project it shows.
+func (s *session) on(output string) (string, string) {
 	if w, ok := ipc.OnOutput(s.wss, output); ok {
-		return wsname.Parse(w.Name).Project
+		return w.Output, wsname.Parse(w.Name).Project
 	}
-	return s.st.Current
+	return s.view.Focused, s.st.Current
 }
 
-// focus goes to ws. Entering another project first brings back the
-// workspaces it had on the other outputs, all in one sway command so the
-// outputs switch together.
-func (s *session) focus(ws string) error {
+// show puts ws on out and focuses it, see nav.Show.
+func (s *session) show(ws, out string) error {
+	return s.apply(nav.Show(s.st, s.names, s.view, ws, out))
+}
+
+// open opens project with its layout, see nav.Open.
+func (s *session) open(project, out string) error {
+	return s.apply(nav.Open(s.st, s.names, s.view, project, out))
+}
+
+// apply makes sway show want, in one command so the outputs switch
+// together. Workspaces that change output are moved first; that can leave
+// sway showing other workspaces on the outputs involved, so each output
+// that changed, or that a workspace left, is then set explicitly, the
+// focused one last.
+func (s *session) apply(want state.View) error {
+	where := map[string]string{}
+	for _, w := range s.wss {
+		where[w.Name] = w.Output
+	}
 	var cmds []string
-	if p := wsname.Parse(ws).Project; p != s.start {
-		for _, r := range s.st.Restore(p, ws, s.names, s.visible) {
-			cmds = append(cmds, "workspace "+ipc.Quote(r))
+	touched := map[string]string{}
+	for _, o := range state.Outputs(want.Shown) {
+		ws := want.Shown[o]
+		if from, ok := where[ws]; ok && from != o {
+			cmds = append(cmds, "workspace "+ipc.Quote(ws), "move workspace to output "+ipc.Quote(o))
+			touched[from] = ""
+		}
+		if ws != s.view.Shown[o] {
+			touched[o] = ""
 		}
 	}
-	cmds = append(cmds, "workspace "+ipc.Quote(ws))
-	if err := s.conn.Command(strings.Join(cmds, "; ")); err != nil {
-		return err
+	for _, o := range state.Outputs(touched) {
+		if ws := want.Shown[o]; ws != "" && o != want.Focused {
+			cmds = append(cmds, "focus output "+ipc.Quote(o), "workspace "+ipc.Quote(ws))
+		}
 	}
-	s.st.Observe(ws)
-	return nil
+	cmds = append(cmds, "focus output "+ipc.Quote(want.Focused), "workspace "+ipc.Quote(want.Shown[want.Focused]))
+	return s.conn.Command(strings.Join(cmds, "; "))
 }
 
 func (s *session) move(ws string) error {
@@ -335,14 +361,20 @@ func pick(moveWindow bool) error {
 		return err
 	}
 	return withSession(func(s *session) error {
-		ws := nav.PickTarget(s.st, s.names, choice)
-		if ws == "" {
+		c := nav.PickTarget(s.st, s.names, choice)
+		if c.Project != "" {
+			if !moveWindow {
+				return s.open(c.Project, s.view.Focused)
+			}
+			c.Workspace, _ = s.st.ProjectTarget(c.Project, s.names)
+		}
+		if c.Workspace == "" {
 			return nil
 		}
 		if moveWindow {
-			return s.move(ws)
+			return s.move(c.Workspace)
 		}
-		return s.focus(ws)
+		return s.show(c.Workspace, s.view.Focused)
 	})
 }
 
@@ -394,11 +426,6 @@ func renameWorkspace(from, to string) error {
 			return err
 		}
 		s.st.Rename(from, to)
-		if wss, err := s.conn.Workspaces(); err == nil {
-			if f, ok := ipc.Focused(wss); ok {
-				s.st.Observe(f.Name)
-			}
-		}
 		return nil
 	})
 }
